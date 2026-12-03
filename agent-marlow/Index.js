@@ -15,6 +15,14 @@ import {
   BUSINESS_NAME,
   FAQ_ENTRIES,
 } from "./config/marlowFaq.js";
+import {
+  getFareharborApiConfig,
+  getFareharborItems,
+  getFareharborAvailability,
+  getFareharborAvailabilityDetails,
+  createFareharborBooking,
+  validateFareharborBooking,
+} from "./services/fareHarborClient.js";
 
 dotenv.config();
 
@@ -51,6 +59,12 @@ const FAREHARBOUR_TIME_ZONE =
   "Europe/London";
 const APPOINTMENT_SLOT_LIMIT = 3;
 const FAREHARBOUR_CACHE_TTL_MS = 30000;
+const FAREHARBOR_ITEMS_CACHE_TTL_MS =
+  30000;
+const FAREHARBOR_AVAILABILITY_LOOKAHEAD_DAYS =
+  35;
+const FAREHARBOR_AVAILABILITY_RANGE_DAYS =
+  7;
 
 const mongoClient = new MongoClient(MONGODB_URI);
 
@@ -59,6 +73,11 @@ let callsCollection;
 let fareharbourSlotsCache = {
   fetchedAt: 0,
   slots: [],
+  pendingRequest: null,
+};
+let fareharborItemsCache = {
+  fetchedAt: 0,
+  items: [],
   pendingRequest: null,
 };
 
@@ -453,6 +472,2293 @@ const formatAppointmentSlot = (
   return `${dateText} at ${startTime}${endTime ? ` to ${endTime}` : ""}`;
 };
 
+const addDaysToDateKey = (
+  dateKey,
+  days
+) => {
+  const date = new Date(
+    `${dateKey}T00:00:00Z`
+  );
+  date.setUTCDate(
+    date.getUTCDate() + days
+  );
+  return date
+    .toISOString()
+    .slice(0, 10);
+};
+
+const listFareharborServices = (
+  items = []
+) =>
+  items
+    .map((item) => item.name)
+    .filter(Boolean)
+    .join("; ");
+
+const isFareharborApiFallbackError = (
+  error
+) =>
+  [
+    "FAREHARBOR_CONFIG_MISSING",
+    "FAREHARBOR_API_REQUEST_FAILED",
+    "FAREHARBOR_API_TIMEOUT",
+  ].includes(error?.code);
+
+const fetchFareharborItemsCached =
+  async () => {
+    const now = Date.now();
+
+    if (
+      fareharborItemsCache.fetchedAt &&
+      now -
+        fareharborItemsCache.fetchedAt <
+        FAREHARBOR_ITEMS_CACHE_TTL_MS
+    ) {
+      return fareharborItemsCache.items;
+    }
+
+    if (fareharborItemsCache.pendingRequest) {
+      return fareharborItemsCache.pendingRequest;
+    }
+
+    fareharborItemsCache.pendingRequest =
+      (async () => {
+        const items =
+          await getFareharborItems();
+
+        fareharborItemsCache = {
+          fetchedAt: Date.now(),
+          items,
+          pendingRequest: null,
+        };
+
+        return items;
+      })();
+
+    try {
+      return await fareharborItemsCache.pendingRequest;
+    } catch (error) {
+      fareharborItemsCache.pendingRequest =
+        null;
+      throw error;
+    }
+  };
+
+const resolveFareharborItemSelection =
+  async (parsed, context) => {
+    const items =
+      await fetchFareharborItemsCached();
+    const normalizedRequest =
+      normalizeText(parsed.request || "");
+    const matchedItems =
+      normalizedRequest
+        ? items.filter((item) => {
+            const normalizedItemName =
+              normalizeText(
+                item.name || ""
+              );
+            return (
+              normalizedItemName &&
+              normalizedRequest.includes(
+                normalizedItemName
+              )
+            );
+          })
+        : [];
+
+    if (matchedItems.length === 1) {
+      return {
+        status: "selected",
+        item: matchedItems[0],
+        items,
+      };
+    }
+
+    if (matchedItems.length > 1) {
+      return {
+        status: "ambiguous",
+        items: matchedItems,
+      };
+    }
+
+    if (context.selectedFareharborItem) {
+      const selectedItem = items.find(
+        (item) =>
+          String(item.id) ===
+          String(
+            context
+              .selectedFareharborItem?.id
+          )
+      );
+
+      if (selectedItem) {
+        return {
+          status: "selected",
+          item: selectedItem,
+          items,
+        };
+      }
+    }
+
+    return {
+      status: "service_selection_required",
+      items,
+    };
+  };
+
+const buildFareharborAvailabilityRanges =
+  (parsed = {}) => {
+    if (parsed.preferred_date) {
+      return [
+        {
+          startDate:
+            parsed.preferred_date,
+          endDate:
+            parsed.preferred_date,
+        },
+      ];
+    }
+
+    const todayDateKey =
+      getSlotDateKey(new Date());
+    const ranges = [];
+
+    for (
+      let offset = 0;
+      offset <
+      FAREHARBOR_AVAILABILITY_LOOKAHEAD_DAYS;
+      offset +=
+        FAREHARBOR_AVAILABILITY_RANGE_DAYS
+    ) {
+      const startDate =
+        addDaysToDateKey(
+          todayDateKey,
+          offset
+        );
+      const endOffset = Math.min(
+        offset +
+          FAREHARBOR_AVAILABILITY_RANGE_DAYS -
+          1,
+        FAREHARBOR_AVAILABILITY_LOOKAHEAD_DAYS -
+          1
+      );
+
+      ranges.push({
+        startDate,
+        endDate: addDaysToDateKey(
+          todayDateKey,
+          endOffset
+        ),
+      });
+    }
+
+    return ranges;
+  };
+
+const adaptFareharborAvailabilityToSlot =
+  (
+    availability,
+    selectedItem
+  ) => {
+    const start = availability.start
+      ? new Date(availability.start)
+      : null;
+    const end = availability.end
+      ? new Date(availability.end)
+      : null;
+
+    if (
+      !start ||
+      Number.isNaN(start.getTime())
+    ) {
+      return null;
+    }
+
+    return {
+      uid: String(
+        availability.availabilityId || ""
+      ),
+      title: selectedItem.name || "",
+      start,
+      end,
+      dateKey: getSlotDateKey(start),
+      timeKey: getSlotTimeKey(start),
+      fareharborItemId:
+        selectedItem.id,
+      fareharborAvailabilityId:
+        availability.availabilityId ??
+        null,
+      customerTypeRates:
+        availability.customerTypeRates ||
+        [],
+      capacity:
+        availability.capacity ?? null,
+      minimumPartySize:
+        availability.minimumPartySize ??
+        null,
+      maximumPartySize:
+        availability.maximumPartySize ??
+        null,
+      onlineBookingStatus:
+        availability.onlineBookingStatus ||
+        null,
+    };
+  };
+
+const fetchFareharborApiSlotsForItem =
+  async (selectedItem, parsed) => {
+    const ranges =
+      buildFareharborAvailabilityRanges(
+        parsed
+      );
+    let allSlots = [];
+
+    for (const range of ranges) {
+      const availabilities =
+        await getFareharborAvailability({
+          itemId: selectedItem.id,
+          startDate:
+            range.startDate,
+          endDate: range.endDate,
+        });
+
+      const slots =
+        availabilities
+          .map((availability) =>
+            adaptFareharborAvailabilityToSlot(
+              availability,
+              selectedItem
+            )
+          )
+          .filter(Boolean);
+
+      allSlots = allSlots
+        .concat(slots)
+        .filter(
+          (slot) =>
+            slot.start > new Date()
+        )
+        .sort(
+          (a, b) => a.start - b.start
+        );
+
+      if (
+        filterSlotsByPreference(
+          allSlots,
+          parsed
+        ).length >=
+        APPOINTMENT_SLOT_LIMIT
+      ) {
+        break;
+      }
+    }
+
+    return allSlots;
+  };
+
+const fetchAppointmentSlotsWithFallback =
+  async (parsed, context) => {
+    try {
+      const config =
+        getFareharborApiConfig();
+
+      if (config.missingEnvVars.length) {
+        const error = new Error(
+          `Missing FareHarbor API environment variables: ${config.missingEnvVars.join(
+            ", "
+          )}`
+        );
+        error.code =
+          "FAREHARBOR_CONFIG_MISSING";
+        throw error;
+      }
+
+      const itemResolution =
+        await resolveFareharborItemSelection(
+          parsed,
+          context
+        );
+
+      if (
+        itemResolution.status !==
+        "selected"
+      ) {
+        return itemResolution;
+      }
+
+      context.selectedFareharborItem =
+        itemResolution.item;
+
+      return {
+        status: "selected",
+        source: "fareharbor_api",
+        item: itemResolution.item,
+        slots:
+          await fetchFareharborApiSlotsForItem(
+            itemResolution.item,
+            parsed
+          ),
+      };
+    } catch (error) {
+      if (
+        !isFareharborApiFallbackError(
+          error
+        )
+      ) {
+        throw error;
+      }
+
+      console.warn(
+        "Falling back to FareHarbor ICS availability:",
+        error.message
+      );
+
+      return {
+        status: "fallback",
+        source: "ics",
+        slots:
+          await fetchFareharbourSlots(),
+      };
+    }
+  };
+
+const createEmptyBookingState =
+  () => ({
+    status: "none",
+    customerDetails: {},
+    validationResult: null,
+    requirements: null,
+    validatedCustomerDetails:
+      null,
+    bookingId: null,
+    bookingUuid: null,
+    confirmationUrl: null,
+    confirmedBooking: null,
+  });
+
+const cloneBookingDetails = (
+  details = {}
+) =>
+  JSON.parse(
+    JSON.stringify(details || {})
+  );
+
+const buildBookingDetailSeed = (
+  context
+) => {
+  const customerDetails = {
+    contact: {},
+  };
+
+  if (context.FROM_NUMBER) {
+    customerDetails.phone =
+      context.FROM_NUMBER;
+    customerDetails.contact.phone =
+      context.FROM_NUMBER;
+  }
+
+  return customerDetails;
+};
+
+const buildBookingFieldId = (
+  prefix,
+  value
+) => `${prefix}_${value}`;
+
+const buildRequiredFieldDescriptor =
+  ({
+    id,
+    type,
+    label,
+    customFieldId = null,
+    customerTypeRateId = null,
+    customerTypeName = "",
+  }) => ({
+    id,
+    type,
+    label,
+    customFieldId,
+    customerTypeRateId,
+    customerTypeName,
+  });
+
+const buildBookingRequirements =
+  (
+    slot,
+    availabilityDetails
+  ) => {
+    const customerTypes =
+      availabilityDetails
+        ?.customerTypeRates?.length
+        ? availabilityDetails.customerTypeRates
+        : [];
+    const bookingCustomFields =
+      (
+        availabilityDetails?.bookingCustomFieldInstances ||
+        []
+      ).filter(
+        (field) => field.isRequired
+      );
+    const requiredFields = [
+      buildRequiredFieldDescriptor({
+        id: "name",
+        type: "contact",
+        label: "full name",
+      }),
+      buildRequiredFieldDescriptor({
+        id: "phone",
+        type: "contact",
+        label: "phone number",
+      }),
+      buildRequiredFieldDescriptor({
+        id: "email",
+        type: "contact",
+        label: "email address",
+      }),
+      buildRequiredFieldDescriptor({
+        id:
+          customerTypes.length > 1
+            ? "customerSelections"
+            : "guestCount",
+        type:
+          customerTypes.length > 1
+            ? "customerSelections"
+            : "guestCount",
+        label:
+          customerTypes.length > 1
+            ? "guest numbers for each customer type"
+            : "number of guests",
+      }),
+    ];
+
+    for (const field of bookingCustomFields) {
+      requiredFields.push(
+        buildRequiredFieldDescriptor({
+          id: buildBookingFieldId(
+            "booking_custom_field",
+            field.customFieldId
+          ),
+          type: "bookingCustomField",
+          label: field.name,
+          customFieldId:
+            field.customFieldId,
+        })
+      );
+    }
+
+    for (const customerType of customerTypes) {
+      for (const field of customerType.customFieldInstances.filter(
+        (instance) =>
+          instance.isRequired
+      )) {
+        requiredFields.push(
+          buildRequiredFieldDescriptor({
+            id: buildBookingFieldId(
+              `customer_custom_field_${customerType.id}`,
+              field.customFieldId
+            ),
+            type: "customerCustomField",
+            label: field.name,
+            customFieldId:
+              field.customFieldId,
+            customerTypeRateId:
+              customerType.id,
+            customerTypeName:
+              customerType.name,
+          })
+        );
+      }
+    }
+
+    return {
+      availabilityId:
+        slot.fareharborAvailabilityId ||
+        availabilityDetails
+          ?.availabilityId ||
+        null,
+      itemId:
+        slot.fareharborItemId ||
+        availabilityDetails?.itemId ||
+        null,
+      minimumPartySize:
+        availabilityDetails
+          ?.minimumPartySize ??
+        slot.minimumPartySize ??
+        null,
+      maximumPartySize:
+        availabilityDetails
+          ?.maximumPartySize ??
+        slot.maximumPartySize ??
+        null,
+      onlineBookingStatus:
+        availabilityDetails
+          ?.onlineBookingStatus ||
+        slot.onlineBookingStatus ||
+        null,
+      requiredFields,
+      customerTypes,
+      bookingCustomFields,
+    };
+  };
+
+const bookingCountWords = {
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+};
+
+const parseCountValue = (
+  value = ""
+) => {
+  if (/^\d+$/.test(value)) {
+    return Number(value);
+  }
+
+  return (
+    bookingCountWords[
+      value.toLowerCase()
+    ] || null
+  );
+};
+
+const escapeRegex = (
+  value = ""
+) =>
+  value.replace(
+    /[.*+?^${}()|[\]\\]/g,
+    "\\$&"
+  );
+
+const extractEmailFromRequest = (
+  request = ""
+) => {
+  const match = request.match(
+    /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i
+  );
+  return match
+    ? match[0].toLowerCase()
+    : "";
+};
+
+const normalizePhoneValue = (
+  value = ""
+) => {
+  const trimmed = value.trim();
+  const hasPlus =
+    trimmed.startsWith("+");
+  const digitsOnly =
+    trimmed.replace(/\D/g, "");
+
+  if (digitsOnly.length < 7) {
+    return "";
+  }
+
+  return hasPlus
+    ? `+${digitsOnly}`
+    : digitsOnly;
+};
+
+const extractPhoneFromRequest = (
+  request = ""
+) => {
+  const match = request.match(
+    /(?:\+\d[\d\s().-]{6,}\d|\b\d[\d\s().-]{6,}\d\b)/
+  );
+
+  return match
+    ? normalizePhoneValue(match[0])
+    : "";
+};
+
+const extractNameFromRequest = (
+  request = ""
+) => {
+  const match = request.match(
+    /\b(?:my name is|i am|i'm|this is)\s+([A-Za-z][A-Za-z' -]{1,80})/i
+  );
+
+  return match?.[1]?.trim() || "";
+};
+
+const extractGuestCountFromRequest =
+  (request = "") => {
+    const normalized =
+      normalizeText(request);
+    const countPattern =
+      "(\\d+|one|two|three|four|five|six|seven|eight|nine|ten)";
+    const patterns = [
+      new RegExp(
+        `\\bparty of\\s+${countPattern}\\b`
+      ),
+      new RegExp(
+        `\\b${countPattern}\\s+(?:guests|guest|people|person|adults|adult|children|child)\\b`
+      ),
+      new RegExp(
+        `\\bfor\\s+${countPattern}\\b`
+      ),
+    ];
+
+    for (const pattern of patterns) {
+      const match =
+        normalized.match(pattern);
+
+      if (match?.[1]) {
+        return parseCountValue(
+          match[1]
+        );
+      }
+    }
+
+    return null;
+  };
+
+const mergeCustomerSelections = (
+  existingSelections = [],
+  nextSelections = []
+) => {
+  const mergedSelections = new Map();
+
+  for (const selection of [
+    ...existingSelections,
+    ...nextSelections,
+  ]) {
+    if (
+      !selection?.customerTypeRateId
+    ) {
+      continue;
+    }
+
+    mergedSelections.set(
+      String(
+        selection.customerTypeRateId
+      ),
+      selection
+    );
+  }
+
+  return Array.from(
+    mergedSelections.values()
+  );
+};
+
+const extractCustomerSelectionsFromRequest =
+  (
+    request = "",
+    customerTypes = []
+  ) => {
+    const normalized =
+      normalizeText(request);
+    const selections = [];
+
+    for (const customerType of customerTypes) {
+      const names = [
+        customerType.name,
+        customerType.singular,
+        customerType.plural,
+      ]
+        .map((name) =>
+          normalizeText(name)
+        )
+        .filter(Boolean);
+
+      for (const name of names) {
+        const match = normalized.match(
+          new RegExp(
+            `\\b(\\d+|one|two|three|four|five|six|seven|eight|nine|ten)\\s+${escapeRegex(
+              name
+            )}\\b`
+          )
+        );
+
+        if (match?.[1]) {
+          selections.push({
+            customerTypeRateId:
+              customerType.id,
+            customerTypeName:
+              customerType.name,
+            quantity:
+              parseCountValue(
+                match[1]
+              ) || 0,
+          });
+          break;
+        }
+      }
+    }
+
+    return selections.filter(
+      (selection) =>
+        selection.quantity > 0
+    );
+  };
+
+const getMissingBookingFields =
+  (
+    requirements,
+    customerDetails
+  ) => {
+    if (!requirements) {
+      return [];
+    }
+
+    return requirements.requiredFields.filter(
+      (field) => {
+        if (field.id === "name") {
+          return !customerDetails.name;
+        }
+
+        if (field.id === "phone") {
+          return !customerDetails.phone;
+        }
+
+        if (field.id === "email") {
+          return !customerDetails.email;
+        }
+
+        if (field.id === "guestCount") {
+          return !Number(
+            customerDetails.guestCount
+          );
+        }
+
+        if (
+          field.id ===
+          "customerSelections"
+        ) {
+          return !(
+            Array.isArray(
+              customerDetails.customerSelections
+            ) &&
+            customerDetails.customerSelections
+              .some(
+                (selection) =>
+                  Number(
+                    selection.quantity
+                  ) > 0
+              )
+          );
+        }
+
+        if (
+          field.type ===
+          "bookingCustomField"
+        ) {
+          return !(
+            Array.isArray(
+              customerDetails.bookingCustomFieldValues
+            ) &&
+            customerDetails.bookingCustomFieldValues.some(
+              (value) =>
+                String(
+                  value.custom_field
+                ) ===
+                String(
+                  field.customFieldId
+                )
+            )
+          );
+        }
+
+        if (
+          field.type ===
+          "customerCustomField"
+        ) {
+          return !(
+            Array.isArray(
+              customerDetails.customerCustomFieldValues
+            ) &&
+            customerDetails.customerCustomFieldValues.some(
+              (value) =>
+                String(
+                  value.customerTypeRateId
+                ) ===
+                  String(
+                    field.customerTypeRateId
+                  ) &&
+                String(
+                  value.custom_field
+                ) ===
+                  String(
+                    field.customFieldId
+                  )
+            )
+          );
+        }
+
+        return false;
+      }
+    );
+  };
+
+const describeBookingField = (
+  field
+) => {
+  if (field.id === "name") {
+    return "full name";
+  }
+
+  if (field.id === "phone") {
+    return "phone number";
+  }
+
+  if (field.id === "email") {
+    return "email address";
+  }
+
+  if (field.id === "guestCount") {
+    return "number of guests";
+  }
+
+  if (
+    field.id ===
+    "customerSelections"
+  ) {
+    return "guest numbers for each customer type";
+  }
+
+  if (
+    field.type ===
+    "bookingCustomField"
+  ) {
+    return field.label;
+  }
+
+  if (
+    field.type ===
+    "customerCustomField"
+  ) {
+    return `${field.label} for ${field.customerTypeName}`;
+  }
+
+  return field.label;
+};
+
+const buildBookingPrompt = (
+  missingFields = []
+) => {
+  const fieldLabels =
+    missingFields
+      .slice(0, 3)
+      .map(describeBookingField);
+
+  if (!fieldLabels.length) {
+    return "";
+  }
+
+  if (fieldLabels.length === 1) {
+    return fieldLabels[0];
+  }
+
+  if (fieldLabels.length === 2) {
+    return `${fieldLabels[0]} and ${fieldLabels[1]}`;
+  }
+
+  return `${fieldLabels
+    .slice(0, -1)
+    .join(", ")}, and ${
+    fieldLabels[
+      fieldLabels.length - 1
+    ]
+  }`;
+};
+
+const buildSelectedSlotForBooking =
+  async (slot, context) => {
+    if (
+      !slot?.fareharborAvailabilityId ||
+      !slot?.fareharborItemId
+    ) {
+      context.booking = {
+        status: "failed",
+        customerDetails:
+          buildBookingDetailSeed(
+            context
+          ),
+        validationResult: {
+          valid: false,
+          reason:
+            "fareharbor_identifiers_missing",
+        },
+        requirements: null,
+      };
+
+      return slot;
+    }
+
+    try {
+      const availabilityDetails =
+        await getFareharborAvailabilityDetails({
+          availabilityId:
+            slot.fareharborAvailabilityId,
+        });
+      const enrichedSlot = {
+        ...slot,
+        fareharborItemId:
+          availabilityDetails.itemId ||
+          slot.fareharborItemId,
+        fareharborAvailabilityId:
+          availabilityDetails.availabilityId ||
+          slot.fareharborAvailabilityId,
+        customerTypeRates:
+          availabilityDetails.customerTypeRates,
+        capacity:
+          availabilityDetails.capacity,
+        minimumPartySize:
+          availabilityDetails.minimumPartySize,
+        maximumPartySize:
+          availabilityDetails.maximumPartySize,
+        onlineBookingStatus:
+          availabilityDetails.onlineBookingStatus,
+        bookingCustomFieldInstances:
+          availabilityDetails.bookingCustomFieldInstances,
+      };
+      const previousDetails =
+        context.booking
+          ?.customerDetails || {};
+      const seededDetails =
+        buildBookingDetailSeed(
+          context
+        );
+      const existingDetails = {
+        ...seededDetails,
+        name:
+          previousDetails.name || "",
+        email:
+          previousDetails.email || "",
+        phone:
+          previousDetails.phone ||
+          seededDetails.phone ||
+          "",
+        guestCount:
+          previousDetails.guestCount ??
+          null,
+        contact: {
+          ...seededDetails.contact,
+          name:
+            previousDetails.name || "",
+          email:
+            previousDetails.email || "",
+          phone:
+            previousDetails.phone ||
+            seededDetails.phone ||
+            "",
+        },
+      };
+      const requirements =
+        buildBookingRequirements(
+          enrichedSlot,
+          availabilityDetails
+        );
+      const missingFields =
+        getMissingBookingFields(
+          requirements,
+          existingDetails
+        );
+
+      context.booking = {
+        status: missingFields.length
+          ? "collecting_details"
+          : "ready_for_validation",
+        customerDetails:
+          existingDetails,
+        validationResult: null,
+        requirements: {
+          ...requirements,
+          missingFields,
+        },
+      };
+
+      return enrichedSlot;
+    } catch (error) {
+      console.warn(
+        "Unable to load FareHarbor booking requirements:",
+        error.message
+      );
+
+      context.booking = {
+        status: "failed",
+        customerDetails:
+          buildBookingDetailSeed(
+            context
+          ),
+        validationResult: {
+          valid: false,
+          reason:
+            "fareharbor_booking_prep_unavailable",
+          message: error.message,
+        },
+        requirements: null,
+      };
+
+      return slot;
+    }
+  };
+
+const updateCollectedBookingDetails =
+  (parsed, context) => {
+    if (!context.booking?.requirements) {
+      return null;
+    }
+
+    const request =
+      parsed.request || "";
+    const customerDetails = {
+      ...buildBookingDetailSeed(
+        context
+      ),
+      ...(context.booking
+        .customerDetails || {}),
+      contact: {
+        ...buildBookingDetailSeed(
+          context
+        ).contact,
+        ...(context.booking
+          .customerDetails?.contact || {}),
+      },
+    };
+    const name =
+      extractNameFromRequest(request);
+    const email =
+      extractEmailFromRequest(request);
+    const phone =
+      extractPhoneFromRequest(request);
+    const guestCount =
+      extractGuestCountFromRequest(
+        request
+      );
+    const customerSelections =
+      extractCustomerSelectionsFromRequest(
+        request,
+        context.booking.requirements
+          .customerTypes || []
+      );
+
+    if (name) {
+      customerDetails.name = name;
+      customerDetails.contact.name =
+        name;
+    }
+
+    if (email) {
+      customerDetails.email = email;
+      customerDetails.contact.email =
+        email;
+    }
+
+    if (phone) {
+      customerDetails.phone = phone;
+      customerDetails.contact.phone =
+        phone;
+    }
+
+    if (guestCount) {
+      customerDetails.guestCount =
+        guestCount;
+    }
+
+    if (customerSelections.length) {
+      customerDetails.customerSelections =
+        mergeCustomerSelections(
+          customerDetails.customerSelections ||
+            [],
+          customerSelections
+        );
+    } else if (
+      guestCount &&
+      context.booking.requirements
+        .customerTypes?.length === 1
+    ) {
+      customerDetails.customerSelections =
+        [
+          {
+            customerTypeRateId:
+              context.booking.requirements
+                .customerTypes[0].id,
+            customerTypeName:
+              context.booking.requirements
+                .customerTypes[0].name,
+            quantity: guestCount,
+          },
+        ];
+    }
+
+    context.booking = {
+      ...context.booking,
+      customerDetails,
+    };
+    updateCollectedCustomFieldValues(
+      request,
+      context
+    );
+    const finalizedCustomerDetails =
+      context.booking.customerDetails;
+
+    const missingFields =
+      getMissingBookingFields(
+        context.booking.requirements,
+        finalizedCustomerDetails
+      );
+
+    context.booking = {
+      ...context.booking,
+      status: missingFields.length
+        ? "collecting_details"
+        : "ready_for_validation",
+      customerDetails:
+        finalizedCustomerDetails,
+      requirements: {
+        ...context.booking
+          .requirements,
+        missingFields,
+      },
+    };
+
+    return context.booking;
+  };
+
+const buildSelectedSlotResponse =
+  (slot, context) => {
+    const missingFields =
+      context.booking?.requirements
+        ?.missingFields || [];
+
+    if (
+      context.booking?.status ===
+        "collecting_details" &&
+      missingFields.length
+    ) {
+      return {
+        output: {
+          status: "selected",
+          slot,
+          booking:
+            context.booking.requirements,
+        },
+        responseInstruction:
+          `Tell the caller you have selected ${slot.detail} for them. Then ask for their ${buildBookingPrompt(missingFields)}. Do not say the appointment is confirmed or booked, and do not add a generic closing phrase.`,
+        skipFollowUp: false,
+      };
+    }
+
+    if (
+      context.booking?.status ===
+      "ready_for_validation"
+    ) {
+      return {
+        output: {
+          status: "selected",
+          slot,
+          booking:
+            context.booking.requirements,
+        },
+        responseInstruction:
+          `Tell the caller you have selected ${slot.detail} for them and that you now have the details needed for the booking request. Do not say the appointment is confirmed or booked, and do not add a generic closing phrase.`,
+        skipFollowUp: false,
+      };
+    }
+
+    return {
+      output: {
+        status: "selected",
+        slot,
+      },
+      responseInstruction:
+        `Tell the caller you have selected ${slot.detail} for them. Use one warm sentence. Do not say the appointment is confirmed or booked, and do not add a generic closing phrase.`,
+      skipFollowUp: false,
+    };
+  };
+
+const mapValidationHintsToFields = (
+  context,
+  fieldHints = []
+) => {
+  const requiredFields =
+    context.booking?.requirements
+      ?.requiredFields || [];
+  const fieldMap = new Map(
+    requiredFields.map((field) => [
+      field.id,
+      field,
+    ])
+  );
+  const matchedFields = [];
+
+  for (const hint of fieldHints) {
+    if (fieldMap.has(hint)) {
+      matchedFields.push(
+        fieldMap.get(hint)
+      );
+      continue;
+    }
+
+    if (hint === "customField") {
+      matchedFields.push(
+        ...requiredFields.filter(
+          (field) =>
+            field.type ===
+              "bookingCustomField" ||
+            field.type ===
+              "customerCustomField"
+        )
+      );
+      continue;
+    }
+
+    if (
+      hint ===
+      "missing_required_information"
+    ) {
+      matchedFields.push(
+        ...requiredFields
+      );
+    }
+  }
+
+  const uniqueFields = new Map();
+
+  for (const field of matchedFields) {
+    uniqueFields.set(field.id, field);
+  }
+
+  return Array.from(
+    uniqueFields.values()
+  );
+};
+
+const clearInvalidBookingFields = (
+  customerDetails,
+  fields = []
+) => {
+  const nextDetails = {
+    ...customerDetails,
+    contact: {
+      ...(customerDetails.contact || {}),
+    },
+  };
+
+  for (const field of fields) {
+    if (field.id === "name") {
+      nextDetails.name = "";
+      nextDetails.contact.name = "";
+    }
+
+    if (field.id === "phone") {
+      nextDetails.phone = "";
+      nextDetails.contact.phone =
+        "";
+    }
+
+    if (field.id === "email") {
+      nextDetails.email = "";
+      nextDetails.contact.email =
+        "";
+    }
+
+    if (field.id === "guestCount") {
+      nextDetails.guestCount = null;
+      nextDetails.customerSelections =
+        [];
+    }
+
+    if (
+      field.id ===
+      "customerSelections"
+    ) {
+      nextDetails.customerSelections =
+        [];
+      nextDetails.guestCount = null;
+    }
+
+    if (
+      field.type ===
+      "bookingCustomField"
+    ) {
+      nextDetails.bookingCustomFieldValues =
+        (
+          nextDetails.bookingCustomFieldValues ||
+          []
+        ).filter(
+          (value) =>
+            String(
+              value.custom_field
+            ) !==
+            String(
+              field.customFieldId
+            )
+        );
+    }
+
+    if (
+      field.type ===
+      "customerCustomField"
+    ) {
+      nextDetails.customerCustomFieldValues =
+        (
+          nextDetails.customerCustomFieldValues ||
+          []
+        ).filter(
+          (value) =>
+            !(
+              String(
+                value.customerTypeRateId
+              ) ===
+                String(
+                  field.customerTypeRateId
+                ) &&
+              String(
+                value.custom_field
+              ) ===
+                String(
+                  field.customFieldId
+                )
+            )
+        );
+    }
+  }
+
+  return nextDetails;
+};
+
+const normalizeCustomFieldInputValue =
+  (field, request = "") => {
+    const trimmedRequest =
+      request.trim();
+
+    if (!trimmedRequest) {
+      return null;
+    }
+
+    if (field.type === "yes-no") {
+      if (
+        /\b(yes|yeah|yep|true)\b/i.test(
+          trimmedRequest
+        )
+      ) {
+        return "true";
+      }
+
+      if (
+        /\b(no|nope|false)\b/i.test(
+          trimmedRequest
+        )
+      ) {
+        return "false";
+      }
+
+      return null;
+    }
+
+    if (
+      field.type ===
+      "extended-option"
+    ) {
+      const matchingOption =
+        (field.extendedOptions || []).find(
+          (option) =>
+            normalizeText(
+              trimmedRequest
+            ).includes(
+              normalizeText(
+                option.name || ""
+              )
+            )
+        );
+
+      return matchingOption
+        ? String(matchingOption.id)
+        : null;
+    }
+
+    if (field.type === "count") {
+      const count =
+        extractGuestCountFromRequest(
+          trimmedRequest
+        );
+      return count
+        ? String(count)
+        : null;
+    }
+
+    return trimmedRequest;
+  };
+
+const updateCollectedCustomFieldValues =
+  (request, context) => {
+    const requirements =
+      context.booking?.requirements;
+
+    if (!requirements) {
+      return;
+    }
+
+    const candidateFields =
+      requirements.requiredFields.filter(
+        (field) =>
+          field.type ===
+            "bookingCustomField" ||
+          field.type ===
+            "customerCustomField"
+      );
+    const customerDetails = {
+      ...context.booking
+        .customerDetails,
+    };
+
+    for (const requiredField of candidateFields) {
+      const bookingField =
+        requiredField.type ===
+        "bookingCustomField"
+          ? requirements.bookingCustomFields.find(
+              (field) =>
+                String(
+                  field.customFieldId
+                ) ===
+                String(
+                  requiredField.customFieldId
+                )
+            )
+          : requirements.customerTypes
+              .find(
+                (customerType) =>
+                  String(
+                    customerType.id
+                  ) ===
+                  String(
+                    requiredField.customerTypeRateId
+                  )
+              )
+              ?.customFieldInstances.find(
+                (field) =>
+                  String(
+                    field.customFieldId
+                  ) ===
+                  String(
+                    requiredField.customFieldId
+                  )
+              );
+
+      if (!bookingField) {
+        continue;
+      }
+
+      const parsedValue =
+        normalizeCustomFieldInputValue(
+          bookingField,
+          request
+        );
+
+      if (parsedValue === null) {
+        continue;
+      }
+
+      if (
+        requiredField.type ===
+        "bookingCustomField"
+      ) {
+        const values = (
+          customerDetails.bookingCustomFieldValues ||
+          []
+        ).filter(
+          (value) =>
+            String(
+              value.custom_field
+            ) !==
+            String(
+              requiredField.customFieldId
+            )
+        );
+
+        values.push({
+          custom_field:
+            requiredField.customFieldId,
+          value: parsedValue,
+        });
+        customerDetails.bookingCustomFieldValues =
+          values;
+      }
+
+      if (
+        requiredField.type ===
+        "customerCustomField"
+      ) {
+        const values = (
+          customerDetails.customerCustomFieldValues ||
+          []
+        ).filter(
+          (value) =>
+            !(
+              String(
+                value.customerTypeRateId
+              ) ===
+                String(
+                  requiredField.customerTypeRateId
+                ) &&
+              String(
+                value.custom_field
+              ) ===
+                String(
+                  requiredField.customFieldId
+                )
+            )
+        );
+
+        values.push({
+          customerTypeRateId:
+            requiredField.customerTypeRateId,
+          custom_field:
+            requiredField.customFieldId,
+          value: parsedValue,
+        });
+        customerDetails.customerCustomFieldValues =
+          values;
+      }
+    }
+
+    context.booking.customerDetails =
+      customerDetails;
+  };
+
+const formatFareharborMoney = (
+  amount,
+  currency = "GBP"
+) => {
+  if (
+    amount === null ||
+    amount === undefined
+  ) {
+    return "";
+  }
+
+  try {
+    return new Intl.NumberFormat(
+      "en-GB",
+      {
+        style: "currency",
+        currency,
+      }
+    ).format(Number(amount) / 100);
+  } catch {
+    return `${Number(amount) / 100}`;
+  }
+};
+
+const buildGuestSummary = (
+  customerDetails = {}
+) => {
+  if (
+    Array.isArray(
+      customerDetails.customerSelections
+    ) &&
+    customerDetails.customerSelections.length
+  ) {
+    const totalGuests =
+      customerDetails.customerSelections.reduce(
+        (sum, selection) =>
+          sum +
+          Number(
+            selection.quantity || 0
+          ),
+        0
+      );
+
+    if (totalGuests > 0) {
+      return `${totalGuests} ${totalGuests === 1 ? "person" : "people"}`;
+    }
+  }
+
+  if (
+    Number(
+      customerDetails.guestCount
+    ) > 0
+  ) {
+    const guestCount = Number(
+      customerDetails.guestCount
+    );
+    return `${guestCount} ${guestCount === 1 ? "person" : "people"}`;
+  }
+
+  return "";
+};
+
+const buildValidatedBookingSummary =
+  (context) => {
+    const slot =
+      context.selectedAppointmentSlot;
+    const customerDetails =
+      context.booking
+        ?.customerDetails || {};
+    const validationResult =
+      context.booking
+        ?.validationResult || {};
+    const serviceName =
+      context.selectedFareharborItem
+        ?.name ||
+      slot?.title ||
+      "the booking";
+    const guestSummary =
+      buildGuestSummary(
+        customerDetails
+      );
+    const parts = [
+      `You're booking ${serviceName} for ${slot.detail}`,
+    ];
+
+    if (guestSummary) {
+      parts.push(
+        `for ${guestSummary}`
+      );
+    }
+
+    if (customerDetails.name) {
+      parts.push(
+        `under ${customerDetails.name}`
+      );
+    }
+
+    let summary = parts.join(" ");
+
+    if (customerDetails.email) {
+      summary += `. The email is ${customerDetails.email}`;
+    }
+
+    const currency =
+      context.selectedFareharborItem?.raw
+        ?.company?.currency?.toUpperCase?.() ||
+      "GBP";
+    const totalText =
+      formatFareharborMoney(
+        validationResult.price?.total,
+        currency
+      );
+
+    if (totalText) {
+      summary += `. The total is ${totalText}`;
+    }
+
+    summary +=
+      ". Ask whether they would like you to confirm this booking. Do not say it is confirmed or booked yet.";
+
+    return summary;
+  };
+
+const isExplicitBookingConfirmation =
+  (parsed = {}) => {
+    if (
+      parsed.intent ===
+      "confirm_booking"
+    ) {
+      return true;
+    }
+
+    const request = normalizeText(
+      parsed.request || ""
+    );
+
+    if (!request) {
+      return false;
+    }
+
+    if (
+      /\b(no|not yet|dont|do not|change|different|instead)\b/.test(
+        request
+      )
+    ) {
+      return false;
+    }
+
+    return /\b(yes|yeah|yep|please do|go ahead|book it|confirm it|confirm booking|please confirm|that works|sounds good|thats fine)\b/.test(
+      request
+    );
+  };
+
+const isExplicitBookingDecline =
+  (parsed = {}) =>
+    /\b(no|not yet|dont|do not|hold off|wait|not now)\b/.test(
+      normalizeText(parsed.request || "")
+    );
+
+const isAvailabilityChangeRequest =
+  (parsed = {}) => {
+    if (
+      parsed.preferred_date ||
+      parsed.preferred_time
+    ) {
+      return true;
+    }
+
+    const request = normalizeText(
+      parsed.request || ""
+    );
+
+    return /\b(change|different|another|instead|reschedule|move)\b/.test(
+      request
+    ) &&
+      /\b(time|date|slot|appointment|service|tour)\b/.test(
+        request
+      );
+  };
+
+const isBookingDetailUpdateRequest =
+  (parsed = {}) =>
+    /\b(name|email|phone|guest|guests|people|person|adult|adults|child|children)\b/.test(
+      normalizeText(parsed.request || "")
+    );
+
+const buildConfirmedBookingMessage =
+  (context) => {
+    const slot =
+      context.confirmedAppointment ||
+      context.selectedAppointmentSlot;
+    const bookingId =
+      context.booking?.bookingId ||
+      context.booking?.bookingUuid ||
+      "your reference";
+
+    return `Tell the caller their booking is confirmed for ${slot?.detail}. Their confirmation number is ${bookingId}. Use one or two short sentences.`;
+  };
+
+const resetSelectedBookingForLookup =
+  (
+    context,
+    { clearSelectedItem = false } = {}
+  ) => {
+    context.selectedAppointmentSlot =
+      null;
+    context.confirmedAppointment =
+      null;
+    context.booking =
+      createEmptyBookingState();
+
+    if (clearSelectedItem) {
+      context.selectedFareharborItem =
+        null;
+    }
+  };
+
+const clearBookingArtifacts = (
+  booking = {}
+) => ({
+  ...booking,
+  validationResult: null,
+  validatedCustomerDetails:
+    null,
+  bookingId: null,
+  bookingUuid: null,
+  confirmationUrl: null,
+  confirmedBooking: null,
+});
+
+const clearBookingFieldsForRequest =
+  (
+    customerDetails = {},
+    request = ""
+  ) => {
+    const normalizedRequest =
+      normalizeText(request);
+    const nextDetails = {
+      ...customerDetails,
+      contact: {
+        ...(customerDetails.contact || {}),
+      },
+    };
+
+    if (
+      /\b(name)\b/.test(
+        normalizedRequest
+      )
+    ) {
+      nextDetails.name = "";
+      nextDetails.contact.name = "";
+    }
+
+    if (
+      /\b(email)\b/.test(
+        normalizedRequest
+      )
+    ) {
+      nextDetails.email = "";
+      nextDetails.contact.email = "";
+    }
+
+    if (
+      /\b(phone|number|mobile)\b/.test(
+        normalizedRequest
+      )
+    ) {
+      nextDetails.phone = "";
+      nextDetails.contact.phone =
+        "";
+    }
+
+    if (
+      /\b(guest|guests|people|person|adult|adults|child|children)\b/.test(
+        normalizedRequest
+      )
+    ) {
+      nextDetails.guestCount = null;
+      nextDetails.customerSelections =
+        [];
+      nextDetails.customerCustomFieldValues =
+        [];
+    }
+
+    return nextDetails;
+  };
+
+const createConfirmedAppointmentRecord =
+  (
+    context,
+    bookingResult
+  ) => ({
+    ...context.selectedAppointmentSlot,
+    bookingId:
+      bookingResult.bookingId,
+    bookingUuid:
+      bookingResult.bookingUuid,
+    confirmationUrl:
+      bookingResult.confirmationUrl,
+    customerDetails:
+      context.booking
+        .validatedCustomerDetails ||
+      context.booking.customerDetails,
+    validationResult:
+      context.booking.validationResult,
+  });
+
+const refreshAlternativeSlotsForItem =
+  async (context, staleSlot) => {
+    if (
+      !context.selectedFareharborItem
+    ) {
+      return [];
+    }
+
+    const freshSlots =
+      await fetchFareharborApiSlotsForItem(
+        context.selectedFareharborItem,
+        {}
+      );
+
+    return prepareAppointmentSlots(
+      freshSlots.filter(
+        (slot) =>
+          String(
+            slot.fareharborAvailabilityId
+          ) !==
+          String(
+            staleSlot
+              ?.fareharborAvailabilityId
+          )
+      )
+    );
+  };
+
+const handleValidationFailure =
+  async (
+    validationResult,
+    context
+  ) => {
+    if (
+      validationResult.reason ===
+      "slot_unavailable"
+    ) {
+      const staleSlot =
+        context.selectedAppointmentSlot;
+
+      context.selectedAppointmentSlot =
+        null;
+      context.confirmedAppointment =
+        null;
+
+      try {
+        const alternativeSlots =
+          await refreshAlternativeSlotsForItem(
+            context,
+            staleSlot
+          );
+        context.availableAppointmentSlots =
+          alternativeSlots;
+        context.booking = {
+          ...clearBookingArtifacts(
+            context.booking
+          ),
+          status: "failed",
+          validationResult,
+        };
+
+        if (!alternativeSlots.length) {
+          return {
+            output: {
+              status:
+                "selected_slot_unavailable",
+              slots: [],
+            },
+            responseInstruction:
+              "Tell the caller their selected time is no longer available and there are no other current slots for that service right now. Ask them to try again later. Do not say the appointment is confirmed or booked, and do not add any extra closing phrase.",
+            skipFollowUp: false,
+          };
+        }
+
+        return {
+          output: {
+            status:
+              "selected_slot_unavailable",
+            slots: alternativeSlots,
+          },
+          responseInstruction:
+            `Tell the caller their selected time is no longer available. Then offer only these current slots for the same service: ${listAppointmentOptions(alternativeSlots)}. Ask which option they would like. Do not say the appointment is confirmed or booked, and do not add any extra closing phrase.`,
+          skipFollowUp: false,
+        };
+      } catch (error) {
+        console.error(
+          "Failed to refresh FareHarbor availability after validation failure:",
+          error.message
+        );
+
+        context.booking = {
+          ...clearBookingArtifacts(
+            context.booking
+          ),
+          status: "failed",
+          validationResult,
+        };
+
+        return {
+          output: {
+            status:
+              "validation_failed",
+          },
+          responseInstruction:
+            "Tell the caller you cannot complete the booking check right now and ask them to try again shortly. Do not mention internal errors, and do not add any extra closing phrase.",
+          skipFollowUp: false,
+        };
+      }
+    }
+
+    if (
+      validationResult.reason ===
+      "invalid_customer_information"
+    ) {
+      const invalidFields =
+        mapValidationHintsToFields(
+          context,
+          validationResult.fieldHints
+        );
+      const fallbackFields =
+        invalidFields.length
+          ? invalidFields
+          : context.booking
+              ?.requirements
+              ?.requiredFields || [];
+      const customerDetails =
+        clearInvalidBookingFields(
+          context.booking
+            ?.customerDetails || {},
+          fallbackFields
+        );
+
+      context.booking = {
+        ...clearBookingArtifacts(
+          context.booking
+        ),
+        status: "collecting_details",
+        customerDetails,
+        validationResult,
+        requirements: {
+          ...(context.booking
+            ?.requirements || {}),
+          missingFields:
+            fallbackFields,
+        },
+      };
+
+      return {
+        output: {
+          status:
+            "collecting_booking_details",
+          slot:
+            context.selectedAppointmentSlot,
+          booking:
+            context.booking.requirements,
+        },
+        responseInstruction:
+          `Tell the caller you still need their ${buildBookingPrompt(fallbackFields)} for the selected booking. Do not say the appointment is confirmed or booked, and do not add any extra closing phrase.`,
+        skipFollowUp: false,
+      };
+    }
+
+    context.booking = {
+      ...clearBookingArtifacts(
+        context.booking
+      ),
+      status: "failed",
+      validationResult,
+    };
+
+    return {
+      output: {
+        status: "validation_failed",
+      },
+      responseInstruction:
+        "Tell the caller you cannot complete the booking check right now and ask them to try again shortly. Do not mention internal errors, and do not add any extra closing phrase.",
+      skipFollowUp: false,
+    };
+  };
+
+const validateSelectedSlotIfReady =
+  async (context) => {
+    if (
+      context.booking?.status !==
+        "ready_for_validation" ||
+      !context.selectedAppointmentSlot
+        ?.fareharborAvailabilityId
+    ) {
+      return null;
+    }
+
+    try {
+      const validationResult =
+        await validateFareharborBooking({
+          availabilityId:
+            context
+              .selectedAppointmentSlot
+              .fareharborAvailabilityId,
+          customerDetails:
+            context.booking
+              .customerDetails,
+        });
+
+      if (!validationResult.valid) {
+        return handleValidationFailure(
+          validationResult,
+          context
+        );
+      }
+
+      context.booking = {
+        ...context.booking,
+        status: "validated",
+        validationResult,
+        validatedCustomerDetails:
+          cloneBookingDetails(
+            context.booking
+              .customerDetails
+          ),
+      };
+
+      return {
+        output: {
+          status: "validated",
+          slot:
+            context.selectedAppointmentSlot,
+          booking: context.booking,
+        },
+        responseInstruction:
+          buildValidatedBookingSummary(
+            context
+          ),
+        skipFollowUp: false,
+      };
+    } catch (error) {
+      console.error(
+        "FareHarbor booking validation failed:",
+        error.message
+      );
+
+      context.booking = {
+        ...clearBookingArtifacts(
+          context.booking
+        ),
+        status: "failed",
+        validationResult: {
+          valid: false,
+          reason:
+            "validation_unavailable",
+        },
+      };
+
+      return {
+        output: {
+          status: "validation_failed",
+        },
+        responseInstruction:
+          "Tell the caller you cannot complete the booking check right now and ask them to try again shortly. Do not mention internal errors, and do not add any extra closing phrase.",
+        skipFollowUp: false,
+      };
+    }
+  };
+
+const createFareharborBookingIfConfirmed =
+  async (context) => {
+    if (
+      context.booking?.status ===
+        "confirmed" &&
+      context.booking?.bookingId
+    ) {
+      return {
+        output: {
+          status: "confirmed",
+          slot:
+            context.confirmedAppointment,
+          booking: context.booking,
+        },
+        responseInstruction:
+          buildConfirmedBookingMessage(
+            context
+          ),
+        skipFollowUp: false,
+      };
+    }
+
+    if (
+      context.booking?.status !==
+        "validated" ||
+      !context.selectedAppointmentSlot
+        ?.fareharborAvailabilityId
+    ) {
+      return {
+        output: {
+          status: "booking_not_ready",
+        },
+        responseInstruction:
+          "Tell the caller you still need to finish checking the booking details before you can confirm it. Do not say the appointment is confirmed or booked, and do not add any extra closing phrase.",
+        skipFollowUp: false,
+      };
+    }
+
+    const validatedCustomerDetails =
+      cloneBookingDetails(
+        context.booking
+          .validatedCustomerDetails ||
+          context.booking.customerDetails
+      );
+
+    try {
+      const revalidationResult =
+        await validateFareharborBooking({
+          availabilityId:
+            context
+              .selectedAppointmentSlot
+              .fareharborAvailabilityId,
+          customerDetails:
+            validatedCustomerDetails,
+        });
+
+      if (!revalidationResult.valid) {
+        context.booking = {
+          ...clearBookingArtifacts(
+            context.booking
+          ),
+          status: "failed",
+          validationResult:
+            revalidationResult,
+        };
+
+        return handleValidationFailure(
+          revalidationResult,
+          context
+        );
+      }
+
+      context.booking = {
+        ...context.booking,
+        status: "validated",
+        validationResult:
+          revalidationResult,
+        validatedCustomerDetails,
+      };
+
+      const bookingResult =
+        await createFareharborBooking({
+          availabilityId:
+            context
+              .selectedAppointmentSlot
+              .fareharborAvailabilityId,
+          customerDetails:
+            validatedCustomerDetails,
+        });
+
+      if (!bookingResult.created) {
+        context.booking = {
+          ...clearBookingArtifacts(
+            context.booking
+          ),
+          status: "failed",
+          validationResult:
+            bookingResult,
+        };
+
+        return handleValidationFailure(
+          bookingResult,
+          context
+        );
+      }
+
+      context.booking = {
+        ...clearBookingArtifacts(
+          context.booking
+        ),
+        status: "confirmed",
+        bookingId:
+          bookingResult.bookingId,
+        bookingUuid:
+          bookingResult.bookingUuid,
+        confirmationUrl:
+          bookingResult.confirmationUrl,
+        confirmedBooking:
+          bookingResult.booking,
+        validatedCustomerDetails,
+      };
+      context.confirmedAppointment =
+        createConfirmedAppointmentRecord(
+          context,
+          bookingResult
+        );
+
+      return {
+        output: {
+          status: "confirmed",
+          slot:
+            context.confirmedAppointment,
+          booking: context.booking,
+        },
+        responseInstruction:
+          buildConfirmedBookingMessage(
+            context
+          ),
+        skipFollowUp: false,
+      };
+    } catch (error) {
+      console.error(
+        "FareHarbor booking creation failed:",
+        error.message
+      );
+
+      context.booking = {
+        ...clearBookingArtifacts(
+          context.booking
+        ),
+        status: "failed",
+      };
+
+      return {
+        output: {
+          status: "booking_failed",
+        },
+        responseInstruction:
+          "Tell the caller you cannot complete the booking right now and ask them to try again shortly. Do not mention internal errors, and do not add any extra closing phrase.",
+        skipFollowUp: false,
+      };
+    }
+  };
+
 const parseFareharbourSlots = (
   icsText
 ) => {
@@ -763,6 +3069,7 @@ const prepareAppointmentSlots = (
   slots
     .slice(0, APPOINTMENT_SLOT_LIMIT)
     .map((slot, index) => ({
+      ...slot,
       option: index + 1,
       uid: slot.uid,
       title: slot.title,
@@ -787,6 +3094,182 @@ const handleAppointmentRequest =
   async (parsed, context) => {
     const selectedSlotNumber =
       getRequestedSlotNumber(parsed);
+    const hasConfirmedBooking =
+      context.booking?.status ===
+        "confirmed" &&
+      Boolean(context.booking?.bookingId);
+
+    if (
+      hasConfirmedBooking &&
+      isExplicitBookingConfirmation(
+        parsed
+      )
+    ) {
+      return {
+        output: {
+          status: "confirmed",
+          slot:
+            context.confirmedAppointment,
+          booking: context.booking,
+        },
+        responseInstruction:
+          buildConfirmedBookingMessage(
+            context
+          ),
+        skipFollowUp: false,
+      };
+    }
+
+    if (hasConfirmedBooking) {
+      if (
+        parsed.intent ===
+          "find_availability" ||
+        selectedSlotNumber ||
+        isAvailabilityChangeRequest(
+          parsed
+        )
+      ) {
+        const clearSelectedItem =
+          /\bservice\b|\btour\b/.test(
+            normalizeText(
+              parsed.request || ""
+            )
+          );
+        resetSelectedBookingForLookup(
+          context,
+          { clearSelectedItem }
+        );
+      } else if (
+        isBookingDetailUpdateRequest(
+          parsed
+        ) ||
+        isExplicitBookingDecline(
+          parsed
+        )
+      ) {
+        return {
+          output: {
+            status: "confirmed",
+            slot:
+              context.confirmedAppointment,
+            booking: context.booking,
+          },
+          responseInstruction:
+            "Tell the caller their booking is already confirmed, so you cannot change it in place here. Ask whether they would like you to check a new availability instead. Do not say a new booking has been created, and do not add any extra closing phrase.",
+          skipFollowUp: false,
+        };
+      }
+    }
+
+    if (
+      context.selectedAppointmentSlot &&
+      context.booking?.status ===
+        "validated"
+    ) {
+      if (
+        selectedSlotNumber &&
+        context.availableAppointmentSlots
+          ?.length
+      ) {
+        context.selectedAppointmentSlot =
+          null;
+        context.confirmedAppointment =
+          null;
+        context.booking =
+          clearBookingArtifacts({
+            ...context.booking,
+            status: "none",
+          });
+      } else if (
+        isExplicitBookingConfirmation(
+          parsed
+        )
+      ) {
+        return createFareharborBookingIfConfirmed(
+          context
+        );
+      } else if (
+        isExplicitBookingDecline(
+          parsed
+        )
+      ) {
+        context.booking = {
+          ...clearBookingArtifacts(
+            context.booking
+          ),
+          status: "ready_for_validation",
+          customerDetails:
+            context.booking
+              .customerDetails,
+          requirements:
+            context.booking
+              .requirements,
+        };
+
+        return {
+          output: {
+            status:
+              "awaiting_booking_confirmation",
+            slot:
+              context.selectedAppointmentSlot,
+            booking: context.booking,
+          },
+          responseInstruction:
+            "Tell the caller that is fine and ask what they would like to change. Do not say the appointment is confirmed or booked, and do not add any extra closing phrase.",
+          skipFollowUp: false,
+        };
+      } else if (
+        isAvailabilityChangeRequest(
+          parsed
+        )
+      ) {
+        const clearSelectedItem =
+          /\bservice\b|\btour\b/.test(
+            normalizeText(
+              parsed.request || ""
+            )
+          );
+        resetSelectedBookingForLookup(
+          context,
+          { clearSelectedItem }
+        );
+      } else if (
+        isBookingDetailUpdateRequest(
+          parsed
+        )
+      ) {
+        context.booking = {
+          ...clearBookingArtifacts(
+            context.booking
+          ),
+          status: "collecting_details",
+          customerDetails:
+            clearBookingFieldsForRequest(
+              context.booking
+                .customerDetails || {},
+              parsed.request || ""
+            ),
+          requirements:
+            context.booking
+              .requirements,
+        };
+      } else {
+        return {
+          output: {
+            status:
+              "awaiting_booking_confirmation",
+            slot:
+              context.selectedAppointmentSlot,
+            booking: context.booking,
+          },
+          responseInstruction:
+            buildValidatedBookingSummary(
+              context
+            ),
+          skipFollowUp: false,
+        };
+      }
+    }
 
     if (
       selectedSlotNumber &&
@@ -800,16 +3283,96 @@ const handleAppointmentRequest =
         );
 
       if (selectedSlot) {
+        const bookingReadySlot =
+          await buildSelectedSlotForBooking(
+            selectedSlot,
+            context
+          );
+        context.selectedAppointmentSlot =
+          bookingReadySlot;
         context.confirmedAppointment =
-          selectedSlot;
+          null;
 
+        const validationResponse =
+          await validateSelectedSlotIfReady(
+            context
+          );
+
+        if (validationResponse) {
+          return validationResponse;
+        }
+
+        return buildSelectedSlotResponse(
+          bookingReadySlot,
+          context
+        );
+      }
+    }
+
+    if (
+      context.selectedAppointmentSlot &&
+      context.booking?.requirements &&
+      !parsed.preferred_date &&
+      !parsed.preferred_time
+    ) {
+      updateCollectedBookingDetails(
+        parsed,
+        context
+      );
+
+      if (
+        context.booking?.status ===
+          "collecting_details" &&
+        context.booking.requirements
+          .missingFields.length
+      ) {
         return {
           output: {
-            status: "confirmed",
-            slot: selectedSlot,
+            status:
+              "collecting_booking_details",
+            slot:
+              context.selectedAppointmentSlot,
+            booking:
+              context.booking.requirements,
           },
           responseInstruction:
-            `Tell the caller their appointment is confirmed for ${selectedSlot.detail}. Use one warm sentence. Do not add a generic closing phrase.`,
+            `Tell the caller you still need their ${buildBookingPrompt(
+              context.booking.requirements
+                .missingFields
+            )} for the selected booking. Do not say the appointment is confirmed or booked, and do not add a generic closing phrase.`,
+          skipFollowUp: false,
+        };
+      }
+
+      if (
+        context.booking?.status ===
+        "ready_for_validation"
+      ) {
+        const validationResponse =
+          await validateSelectedSlotIfReady(
+            context
+          );
+
+        if (validationResponse) {
+          return validationResponse;
+        }
+      }
+
+      if (
+        context.booking?.status ===
+        "ready_for_validation"
+      ) {
+        return {
+          output: {
+            status:
+              "ready_for_validation",
+            slot:
+              context.selectedAppointmentSlot,
+            booking:
+              context.booking,
+          },
+          responseInstruction:
+            "Tell the caller you now have the booking details needed for the selected slot. Do not say the appointment is confirmed or booked, and do not add a generic closing phrase.",
           skipFollowUp: false,
         };
       }
@@ -817,8 +3380,76 @@ const handleAppointmentRequest =
 
     context.sendAppointmentLookupHoldMessage?.();
 
+    const appointmentSource =
+      await fetchAppointmentSlotsWithFallback(
+        parsed,
+        context
+      );
+
+    if (
+      appointmentSource.status ===
+      "service_selection_required"
+    ) {
+      context.availableAppointmentSlots =
+        [];
+      context.selectedAppointmentSlot =
+        null;
+      context.booking =
+        createEmptyBookingState();
+
+      if (
+        !appointmentSource.items?.length
+      ) {
+        return {
+          output: {
+            status: "no_slots_found",
+            slots: [],
+          },
+          responseInstruction:
+            "Tell the caller briefly that you cannot find any available appointment slots right now and ask them to call back shortly. Do not add any extra closing phrase.",
+          skipFollowUp: false,
+        };
+      }
+
+      return {
+        output: {
+          status:
+            "service_selection_required",
+          services:
+            appointmentSource.items,
+        },
+        responseInstruction:
+          `Ask the caller which service they want to book before checking times. Offer only these services: ${listFareharborServices(appointmentSource.items)}. Do not add any extra closing phrase.`,
+        skipFollowUp: false,
+      };
+    }
+
+    if (
+      appointmentSource.status ===
+      "ambiguous"
+    ) {
+      context.availableAppointmentSlots =
+        [];
+      context.selectedAppointmentSlot =
+        null;
+      context.booking =
+        createEmptyBookingState();
+
+      return {
+        output: {
+          status:
+            "service_selection_ambiguous",
+          services:
+            appointmentSource.items,
+        },
+        responseInstruction:
+          `Tell the caller you need the exact service name before checking times. Ask them to choose from only these matching services: ${listFareharborServices(appointmentSource.items)}. Do not add any extra closing phrase.`,
+        skipFollowUp: false,
+      };
+    }
+
     const allUpcomingSlots =
-      await fetchFareharbourSlots();
+      appointmentSource.slots || [];
     const preferredSlots =
       filterSlotsByPreference(
         allUpcomingSlots,
@@ -850,18 +3481,29 @@ const handleAppointmentRequest =
         );
       context.availableAppointmentSlots =
         [slot];
-      context.confirmedAppointment =
-        slot;
-
-      return {
-        output: {
-          status: "confirmed",
+      const bookingReadySlot =
+        await buildSelectedSlotForBooking(
           slot,
-        },
-        responseInstruction:
-          `Tell the caller that slot is available and their appointment is confirmed for ${slot.detail}. Use one warm sentence. Do not add a generic closing phrase.`,
-        skipFollowUp: false,
-      };
+          context
+        );
+      context.selectedAppointmentSlot =
+        bookingReadySlot;
+      context.confirmedAppointment =
+        null;
+
+      const validationResponse =
+        await validateSelectedSlotIfReady(
+          context
+        );
+
+      if (validationResponse) {
+        return validationResponse;
+      }
+
+      return buildSelectedSlotResponse(
+        bookingReadySlot,
+        context
+      );
     }
 
     if (
@@ -874,6 +3516,10 @@ const handleAppointmentRequest =
         );
       context.availableAppointmentSlots =
         matchingSlots;
+      context.selectedAppointmentSlot =
+        null;
+      context.booking =
+        createEmptyBookingState();
 
       return {
         output: {
@@ -892,6 +3538,10 @@ const handleAppointmentRequest =
       );
     context.availableAppointmentSlots =
       nextSlots;
+    context.selectedAppointmentSlot =
+      null;
+    context.booking =
+      createEmptyBookingState();
 
     if (!nextSlots.length) {
       return {
@@ -1034,6 +3684,10 @@ fastify.register(async function (fastifyInstance) {
         faqEscalated: false,
         appointmentRequested: false,
         availableAppointmentSlots: [],
+        selectedAppointmentSlot: null,
+        selectedFareharborItem: null,
+        booking:
+          createEmptyBookingState(),
         confirmedAppointment: null,
         transferRequested: false,
         transferSucceeded: false,
@@ -1172,9 +3826,13 @@ Rules:
 - If get_faq_answer returns found false, do not guess or improvise. Say exactly: "Transferring your call, hold back." Then call transfer_to_live_agent.
 - If the caller explicitly asks for a person, agent, representative, or human help, say exactly: "Transferring your call, hold back." Then call transfer_to_live_agent immediately.
 - If the caller asks to book, schedule, reserve, or make an appointment, call request_appointment.
+- If you are continuing an appointment conversation and the caller answers your question by naming a service, giving a date or time, or clarifying which appointment they want, call request_appointment again.
+- If you are collecting appointment details after a slot has been selected and the caller gives their name, phone number, email address, guest count, or customer-type details, call request_appointment again.
+- If you have already given the final booking summary and the caller explicitly agrees to proceed, call request_appointment again with intent confirm_booking.
+- If the caller does not agree yet or wants to change the time, service, guest count, or customer details after the final booking summary, call request_appointment again instead of assuming confirmation.
 - If the caller accepts one of the offered appointment options, call request_appointment again with intent choose_slot and selected_slot_number.
 - If the caller asks for a specific date or time, call request_appointment with intent find_availability, preferred_date as YYYY-MM-DD when known, and preferred_time as HH:mm in 24-hour time when known.
-- Appointment availability and confirmations must come from request_appointment. Do not invent availability, time slots, or confirmations.
+- Appointment availability and slot selections must come from request_appointment. Do not invent availability, time slots, selections, or confirmations.
 - You may answer small conversational questions naturally, such as who you are, but do not invent business facts that are not in the FAQ.
 - Ask at most one short follow-up question only when it is genuinely needed to understand the caller's request.
 - Never mention tools, APIs, the FAQ file, function calls, or internal logic.`,
@@ -1206,7 +3864,7 @@ Rules:
                     type: "function",
                     name: "request_appointment",
                     description:
-                      "Check FareHarbor appointment availability, offer the next slots, and confirm the caller's selected slot.",
+                      "Check FareHarbor appointment availability, offer the next slots, select the caller's chosen slot, collect the booking details, validate the booking, and create the FareHarbor booking only after the caller explicitly confirms.",
                     parameters: {
                       type: "object",
                       properties: {
@@ -1215,9 +3873,10 @@ Rules:
                           enum: [
                             "find_availability",
                             "choose_slot",
+                            "confirm_booking",
                           ],
                           description:
-                            "Use find_availability for new booking requests or preferred dates/times. Use choose_slot when the caller accepts one of the offered options.",
+                            "Use find_availability for new booking requests or preferred dates/times. Use choose_slot when the caller accepts one of the offered options. Use confirm_booking only when the caller explicitly agrees to proceed after hearing the final booking summary.",
                         },
                         request: {
                           type: "string",
