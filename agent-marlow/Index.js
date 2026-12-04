@@ -42,17 +42,25 @@ const {
   LIVE_AGENT_NUMBER,
   TOKEN_FAREHARBOUR,
   OPENAI_REALTIME_MODEL,
+  OPENAI_TRANSCRIPTION_MODEL,
   OPENAI_VOICE,
   PORT = 5100,
 } = process.env;
 
 const VOICE = OPENAI_VOICE || "marin";
-const REALTIME_MODEL =
-  OPENAI_REALTIME_MODEL ||
-  "gpt-realtime";
+const REALTIME_MODEL = OPENAI_REALTIME_MODEL?.trim();
+if (!REALTIME_MODEL) {
+  console.error("OPENAI_REALTIME_MODEL is not defined in .env");
+  process.exit(1);
+}
+const TRANSCRIPTION_MODEL = OPENAI_TRANSCRIPTION_MODEL?.trim();
+if (!TRANSCRIPTION_MODEL) {
+  console.error("OPENAI_TRANSCRIPTION_MODEL is not defined in .env");
+  process.exit(1);
+}
 const AUDIO_OUTPUT_SPEED = 1.0;
 const VOICE_STYLE_INSTRUCTIONS =
-  "Speak in a natural British English accent with a warm, polished, human delivery. Use British phrasing and pronunciation naturally, without sounding exaggerated or theatrical. Sound conversational rather than scripted, use light contractions, and keep a normal phone-call pace with brief pauses only where they help clarity.";
+  "Speak in a natural British English accent, like a friendly receptionist having a real conversation. Use warm, varied intonation and gently emphasise meaningful words where natural. Use light contractions and brief pauses, with a normal phone-call pace. Avoid a flat, robotic, exaggerated or theatrical delivery.";
 const FAREHARBOUR_CALENDAR_URL =
   "https://fareharbor.com/integrations/ics/marlowboating/calendar/";
 const FAREHARBOUR_TIME_ZONE =
@@ -117,141 +125,12 @@ fastify.register(fastifyStatic, {
 
 const callSessions = {};
 
-const STOP_WORDS = new Set([
-  "a",
-  "an",
-  "and",
-  "are",
-  "at",
-  "can",
-  "do",
-  "for",
-  "how",
-  "i",
-  "if",
-  "in",
-  "is",
-  "it",
-  "me",
-  "my",
-  "of",
-  "on",
-  "or",
-  "the",
-  "to",
-  "we",
-  "what",
-  "when",
-  "where",
-  "who",
-  "with",
-  "you",
-  "your",
-]);
-
 const normalizeText = (value = "") =>
   value
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-
-const tokenize = (value = "") =>
-  normalizeText(value)
-    .split(" ")
-    .filter(Boolean)
-    .filter((token) => !STOP_WORDS.has(token));
-
-const phraseIncludes = (
-  haystack,
-  phrase
-) =>
-  haystack.includes(
-    normalizeText(phrase)
-  );
-
-const findBestFaqMatch = (question = "") => {
-  const normalizedQuestion = normalizeText(question);
-  const questionTokens = new Set(tokenize(question));
-
-  if (!normalizedQuestion || !questionTokens.size) {
-    return {
-      found: false,
-      answer: null,
-      source: null,
-      faqId: null,
-    };
-  }
-
-  let bestMatch = null;
-  let bestScore = 0;
-
-  for (const entry of FAQ_ENTRIES) {
-    let score = 0;
-    let keywordHits = 0;
-
-    for (const keyword of entry.keywords || []) {
-      const normalizedKeyword = normalizeText(keyword);
-      if (!normalizedKeyword) {
-        continue;
-      }
-
-      if (
-        phraseIncludes(
-          normalizedQuestion,
-          normalizedKeyword
-        )
-      ) {
-        keywordHits += 1;
-        score += normalizedKeyword.includes(" ") ? 5 : 3;
-      }
-    }
-
-    for (const token of tokenize(entry.question)) {
-      if (questionTokens.has(token)) {
-        score += 1;
-      }
-    }
-
-    for (const token of questionTokens) {
-      if (
-        tokenize(entry.question).includes(
-          token
-        )
-      ) {
-        score += 1;
-      }
-    }
-
-    if (
-      keywordHits === 0 &&
-      score < 4
-    ) {
-      continue;
-    }
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestMatch = entry;
-    }
-  }
-
-  if (!bestMatch || bestScore < 5) {
-    return {
-      found: false,
-      answer: null,
-      source: null,
-      faqId: null,
-    };
-  }
-
-  return {
-    found: true,
-    answer: bestMatch.answer,
-    source: bestMatch.question,
-    faqId: bestMatch.id,
-  };
-};
 
 const buildFareharbourCalendarUrl = () => {
   if (!TOKEN_FAREHARBOUR) {
@@ -911,11 +790,6 @@ const buildBookingRequirements =
         label: "phone number",
       }),
       buildRequiredFieldDescriptor({
-        id: "email",
-        type: "contact",
-        label: "email address",
-      }),
-      buildRequiredFieldDescriptor({
         id:
           customerTypes.length > 1
             ? "customerSelections"
@@ -1428,29 +1302,41 @@ const buildSelectedSlotForBooking =
         );
       const existingDetails = {
         ...seededDetails,
+        ...(context.preBooking?.details || {}),
+        ...previousDetails,
         name:
-          previousDetails.name || "",
+          previousDetails.name || context.preBooking?.details?.name || "",
         email:
-          previousDetails.email || "",
+          previousDetails.email || context.preBooking?.details?.email || "",
         phone:
           previousDetails.phone ||
+          context.preBooking?.details?.phone ||
           seededDetails.phone ||
           "",
         guestCount:
           previousDetails.guestCount ??
+          context.preBooking?.details?.guestCount ??
           null,
         contact: {
           ...seededDetails.contact,
           name:
-            previousDetails.name || "",
+            previousDetails.name || context.preBooking?.details?.name || "",
           email:
-            previousDetails.email || "",
+            previousDetails.email || context.preBooking?.details?.email || "",
           phone:
             previousDetails.phone ||
+            context.preBooking?.details?.phone ||
             seededDetails.phone ||
             "",
         },
       };
+      if (availabilityDetails.customerTypeRates?.length === 1 && existingDetails.guestCount) {
+        existingDetails.customerSelections = [{
+          customerTypeRateId: availabilityDetails.customerTypeRates[0].id,
+          customerTypeName: availabilityDetails.customerTypeRates[0].name,
+          quantity: existingDetails.guestCount,
+        }];
+      }
       const requirements =
         buildBookingRequirements(
           enrichedSlot,
@@ -2451,6 +2337,13 @@ const handleValidationFailure =
           context,
           validationResult.fieldHints
         );
+      if (validationResult.fieldHints?.includes("email") && !context.booking?.customerDetails?.email) {
+        return {
+          output: { status: "provider_requires_email" },
+          responseInstruction: "Explain gently that the booking provider requires an email for this booking. Ask whether the caller would like to provide one; if they decline, offer to connect them to a colleague. Never invent an email or claim the booking is confirmed.",
+          skipFollowUp: false,
+        };
+      }
       const fallbackFields =
         invalidFields.length
           ? invalidFields
@@ -3092,6 +2985,21 @@ const listAppointmentOptions = (
 
 const handleAppointmentRequest =
   async (parsed, context) => {
+    if (!context.preBooking?.confirmed) {
+      return {
+        output: { status: "details_confirmation_required" },
+        responseInstruction: "Before checking availability, gently collect the caller's craft, full name, phone number and number of guests. Ask for an email address but accept if they decline. Read the details back and ask the caller to confirm or correct them. Use collect_booking_details to save each answer and their explicit confirmation.",
+        skipFollowUp: false,
+      };
+    }
+    if (!context.selectedAppointmentSlot && !context.availableAppointmentSlots?.length && !parsed.preferred_date) {
+      return {
+        output: { status: "date_required" },
+        responseInstruction: "Ask the caller which date and time they would like before checking availability.",
+        skipFollowUp: false,
+      };
+    }
+    parsed.request = `${context.preBooking.service} ${parsed.request || ""}`;
     const selectedSlotNumber =
       getRequestedSlotNumber(parsed);
     const hasConfirmedBooking =
@@ -3378,13 +3286,13 @@ const handleAppointmentRequest =
       }
     }
 
-    context.sendAppointmentLookupHoldMessage?.();
-
-    const appointmentSource =
-      await fetchAppointmentSlotsWithFallback(
-        parsed,
-        context
-      );
+    const holdTimer = setTimeout(() => context.sendAppointmentLookupHoldMessage?.(), 5000);
+    let appointmentSource;
+    try {
+      appointmentSource = await fetchAppointmentSlotsWithFallback(parsed, context);
+    } finally {
+      clearTimeout(holdTimer);
+    }
 
     if (
       appointmentSource.status ===
@@ -3406,7 +3314,8 @@ const handleAppointmentRequest =
             slots: [],
           },
           responseInstruction:
-            "Tell the caller briefly that you cannot find any available appointment slots right now and ask them to call back shortly. Do not add any extra closing phrase.",
+            'Say exactly: "I’m sorry, I couldn’t find any available slots at the moment. Please do try us again shortly. Thank you for calling Marlow Boating, and have a lovely day."',
+          endCallAfterResponse: true,
           skipFollowUp: false,
         };
       }
@@ -3550,7 +3459,8 @@ const handleAppointmentRequest =
           slots: [],
         },
         responseInstruction:
-          "Tell the caller briefly that you cannot find any available appointment slots right now and ask them to call back shortly. Do not add any extra closing phrase.",
+          'Say exactly: "I’m sorry, I couldn’t find any available slots at the moment. Please do try us again shortly. Thank you for calling Marlow Boating, and have a lovely day."',
+        endCallAfterResponse: true,
         skipFollowUp: false,
       };
     }
@@ -3585,14 +3495,29 @@ const handleAppointmentRequest =
 const createTransferTwiml = (destinationNumber) => {
   const VoiceResponse = twilio.twiml.VoiceResponse;
   const response = new VoiceResponse();
+  response.say({ voice: "alice", language: "en-GB" }, "I'll connect you to a colleague who can help with your question. Please hold, and thank you for your patience.");
   response.dial(
     {
       answerOnBridge: true,
+      timeout: 25,
+      action: `https://${DOMAIN}/transfer-result`,
+      method: "POST",
     },
     destinationNumber
   );
   return response.toString();
 };
+
+fastify.post("/transfer-result", async (req, reply) => {
+  const status = req.body?.DialCallStatus || "unknown";
+  console.log("Live agent dial result:", status, "call:", req.body?.CallSid);
+  const response = new twilio.twiml.VoiceResponse();
+  if (status !== "completed") {
+    response.say({ voice: "alice", language: "en-GB" }, "I'm sorry, our colleague isn't available to answer right now. Please try calling us again shortly. Thank you for calling Marlow Boating, and have a lovely day.");
+  }
+  response.hangup();
+  return reply.header("Content-Type", "text/xml").send(response.toString());
+});
 
 const reconnectWebSocket = (
   ws,
@@ -3680,8 +3605,9 @@ fastify.register(async function (fastifyInstance) {
           }
         ),
         timeNow: today.toLocaleTimeString(),
-        faqMatched: false,
+        faqMatched: null,
         faqEscalated: false,
+        transferReason: "",
         appointmentRequested: false,
         availableAppointmentSlots: [],
         selectedAppointmentSlot: null,
@@ -3689,6 +3615,7 @@ fastify.register(async function (fastifyInstance) {
         booking:
           createEmptyBookingState(),
         confirmedAppointment: null,
+        preBooking: { details: {}, service: "", emailAsked: false, confirmed: false },
         transferRequested: false,
         transferSucceeded: false,
         lastToolUsed: "",
@@ -3728,9 +3655,15 @@ fastify.register(async function (fastifyInstance) {
       let assistantIsSpeaking = false;
       let waitingForTurnToFinish = false;
       let toolCallBuffer = "";
+      let closingResponseId = null;
+      let closingAudioSent = false;
+      let closingMarkPending = false;
+      let latestMediaTimestamp = 0;
+      let playingAudio = null;
+      const interruptedResponses = new Set();
 
       const sendAssistantFollowUp = (
-        instruction
+        instruction, endCallAfterResponse = false
       ) => {
         if (
           !instruction ||
@@ -3744,6 +3677,7 @@ fastify.register(async function (fastifyInstance) {
             type: "response.create",
             response: {
               instructions: instruction,
+              ...(endCallAfterResponse ? { metadata: { purpose: "end_call_no_availability" } } : {}),
               output_modalities: [
                 "audio",
               ],
@@ -3755,7 +3689,7 @@ fastify.register(async function (fastifyInstance) {
       const sendAppointmentLookupHoldMessage =
         () => {
           sendAssistantFollowUp(
-            'Say exactly: "Please wait while I check the available slots for you. Stay with me."'
+            'Say exactly: "Stay with me, I am checking availability for you."'
           );
         };
 
@@ -3784,11 +3718,13 @@ fastify.register(async function (fastifyInstance) {
                     format: {
                       type: "audio/pcmu",
                     },
+                    transcription: {
+                      model: TRANSCRIPTION_MODEL,
+                      language: "en",
+                    },
                     turn_detection: {
-                      type: "server_vad",
-                      threshold: 0.5,
-                      prefix_padding_ms: 300,
-                      silence_duration_ms: 350,
+                      type: "semantic_vad",
+                      eagerness: "medium",
                       create_response: true,
                       interrupt_response: true,
                     },
@@ -3813,6 +3749,7 @@ Rules:
 - Keep phone responses brief, warm, and direct.
 - Speak clearly and naturally for a phone call, with short sentences and no hype.
 - Do not speak quickly. The caller should feel the pace is calm, attentive, and human.
+- Listen patiently when the caller speaks or interrupts. Once they pause, briefly acknowledge their point with a natural "right", "yes", "I see", or "mm-hm" when appropriate, then address what they said. Vary the acknowledgement and avoid repeating it on every turn. Do not talk over the caller.
 - Use natural British English vocabulary and tone.
 - Avoid sounding robotic, overly cheerful, or like you are reading from a script.
 - Answer the caller's actual question first, then stop unless a useful next step is obvious.
@@ -3820,22 +3757,31 @@ Rules:
 - Do not add padding, summaries of your abilities, or generic closing phrases.
 - Never say things like "I hope that helps", "please let me know what else I can help with", "I'm here to help in any way I can", or "I've got lots of information".
 - Do not ask "anything else?" after every answer. Ask a specific, useful question instead, or say nothing more.
-- Most answers should be one or two short sentences. Use a third sentence only when it is genuinely needed.
-- If the caller asks a business-specific question about pricing, policies, location, services, process, availability, booking details, qualifications, hours, or company details, call get_faq_answer before answering.
-- The FAQ source is authoritative. Do not answer business-specific questions from your own knowledge.
-- If get_faq_answer returns found false, do not guess or improvise. Say exactly: "Transferring your call, hold back." Then call transfer_to_live_agent.
-- If the caller explicitly asks for a person, agent, representative, or human help, say exactly: "Transferring your call, hold back." Then call transfer_to_live_agent immediately.
-- If the caller asks to book, schedule, reserve, or make an appointment, call request_appointment.
-- If you are continuing an appointment conversation and the caller answers your question by naming a service, giving a date or time, or clarifying which appointment they want, call request_appointment again.
+- Give a complete answer to the caller's actual question. Prefer concise, natural sentences, but use as many as needed to include the relevant facts, conditions, and requested options; never leave out necessary information just to keep the answer short.
+- For prices, always say the currency explicitly in spoken form, for example "twenty pounds", never just "twenty". When a caller asks for a specific craft's prices without specifying a hire duration, give all the prices and durations listed for that craft, including relevant weekday and weekend differences. If they ask for a specific duration, give the price for that duration and any applicable conditions. Do not invent a price or duration that is not in the knowledge base.
+- When the caller indicates they are ending the conversation, respond with a warm, natural goodbye and thank them for calling Marlow Boating. For example, say "Thanks for calling Marlow Boating. Take care, and have a lovely day." Vary the wording naturally. Do not ask another question or restart the conversation after the goodbye.
+- For business questions, understand the caller's meaning and the conversation so far. Consult the approved knowledge base below directly; the caller does not need to use the same words as an FAQ. Consider all relevant entries, not just the first one, and combine them only when they consistently apply.
+- Explain supported facts in your own natural, warm conversational wording; FAQ answers are source material, not a script to repeat word for word. Preserve every relevant condition, limitation, amount, age and safety detail. Never add business facts, promise an outcome, or claim an action has been completed without confirmation from the appropriate tool.
+- If the question or applicable policy is unclear, ask one short relevant clarification and use the answer and earlier context to reconsider the knowledge base. For example, ask which craft a dog will be on when the powered and unpowered policies differ. Do not guess or choose a policy when important details are missing.
+- If after clarification the approved information is missing, conflicting, or does not clearly support an answer, or the caller needs a decision or action you cannot perform, gently explain you want to make sure they receive accurate guidance and ask whether they would like to speak to a colleague. Never invent an answer. If they explicitly agree, call transfer_to_live_agent with reason faq_unavailable and caller_confirmed true. If they decline, respect their choice and offer to help with another question. Do not transfer merely because the caller used different wording.
+- If the caller explicitly asks for a person, agent, representative, or human help, call transfer_to_live_agent with reason human_request and caller_confirmed true. The transfer system will announce the connection and ask them to hold; do not repeat the announcement before calling the tool.
+- For a booking, first gently collect the craft or service, full name, contact phone number, and number of guests, one question at a time. Ask for an email address and accept a refusal without pressure. Use collect_booking_details whenever the caller gives or corrects these details, including when they decline email. Do not assume the caller's number is correct: ask which number they prefer.
+- Read back the collected details conversationally in natural spoken sentences, without field labels or a list. For example: "Just to check, that's a boat for three people, booked under Fahad, and your contact number is ... You'd rather not give an email, is that all correct?" Adjust the wording naturally to the actual details, and ask if they are correct. If the caller corrects anything, update the details and read them back again. Only send confirmed true to collect_booking_details after the caller explicitly confirms the latest readback. Do not check availability before this confirmation.
+- After the details are confirmed, immediately ask which date and time the caller would like. Do not say "whenever you are ready" or wait for permission to ask. Then call request_appointment with the date and time. If they have already supplied a date or time, acknowledge it and confirm it after the personal details are confirmed.
+- After a slot is selected, collect any additional information required by the booking system. Email is optional unless the booking provider explicitly requires it; never invent an email. If the provider requires it and the caller declines, explain that the provider requires it and offer a transfer to a colleague.
+- Before details are confirmed, save a named service using collect_booking_details. After confirmation, use request_appointment for date, time, service clarification, or slot selection.
 - If you are collecting appointment details after a slot has been selected and the caller gives their name, phone number, email address, guest count, or customer-type details, call request_appointment again.
 - If you have already given the final booking summary and the caller explicitly agrees to proceed, call request_appointment again with intent confirm_booking.
 - If the caller does not agree yet or wants to change the time, service, guest count, or customer details after the final booking summary, call request_appointment again instead of assuming confirmation.
 - If the caller accepts one of the offered appointment options, call request_appointment again with intent choose_slot and selected_slot_number.
-- If the caller asks for a specific date or time, call request_appointment with intent find_availability, preferred_date as YYYY-MM-DD when known, and preferred_time as HH:mm in 24-hour time when known.
+- Once booking details are confirmed, call request_appointment with intent find_availability, preferred_date as YYYY-MM-DD when known, and preferred_time as HH:mm in 24-hour time when known.
 - Appointment availability and slot selections must come from request_appointment. Do not invent availability, time slots, selections, or confirmations.
 - You may answer small conversational questions naturally, such as who you are, but do not invent business facts that are not in the FAQ.
 - Ask at most one short follow-up question only when it is genuinely needed to understand the caller's request.
-- Never mention tools, APIs, the FAQ file, function calls, or internal logic.`,
+- Never mention tools, APIs, the FAQ file, function calls, or internal logic.
+
+Approved Marlow Boating knowledge base (each answer is approved source material, not a required spoken script):
+${JSON.stringify(FAQ_ENTRIES.map(({ id, question, answer }) => ({ id, question, answer })))}`,
                 output_modalities: [
                   "audio",
                 ],
@@ -3843,22 +3789,20 @@ Rules:
                 tools: [
                   {
                     type: "function",
-                    name: "get_faq_answer",
-                    description:
-                      "Retrieve a business answer from the Marlow Boating FAQ source. Use this for business-specific questions instead of answering from general model knowledge.",
+                    name: "collect_booking_details",
+                    description: "Save booking details and corrections before checking availability. Confirm only after the caller explicitly agrees to the latest readback.",
                     parameters: {
                       type: "object",
                       properties: {
-                        question: {
-                          type: "string",
-                          description:
-                            "The caller's business question in plain language.",
-                        },
-                      },
-                      required: [
-                        "question",
-                      ],
-                    },
+                        service: { type: "string", description: "Craft or service requested." },
+                        name: { type: "string", description: "Caller full name." },
+                        phone: { type: "string", description: "Caller preferred contact phone number." },
+                        email: { type: "string", description: "Email address, only if provided." },
+                        email_declined: { type: "boolean", description: "True only if caller declines to give an email." },
+                        guest_count: { type: "integer", description: "Total number of guests." },
+                        confirmed: { type: "boolean", description: "True only after explicit confirmation of the latest complete readback." }
+                      }
+                    }
                   },
                   {
                     type: "function",
@@ -3917,9 +3861,13 @@ Rules:
                           description:
                             "Short reason for the transfer request, such as human_request or faq_unavailable.",
                         },
+                        caller_confirmed: {
+                          type: "boolean",
+                          description: "True only when the caller explicitly agreed to this transfer or asked to speak to a person."
+                        },
                       },
                       required: [
-                        "reason",
+                        "reason", "caller_confirmed",
                       ],
                     },
                   },
@@ -3964,12 +3912,56 @@ Rules:
           try {
             const res = JSON.parse(msg);
 
+            if (res.type === "response.created" && res.response?.metadata?.purpose === "end_call_no_availability") {
+              closingResponseId = res.response.id;
+              closingAudioSent = false;
+            }
+
+            if (res.type === "response.done" && res.response?.id === closingResponseId) {
+              if (res.response.status === "completed" && closingAudioSent && !interruptedResponses.has(res.response.id) && conn.socket.readyState === WebSocket.OPEN && wsContext.streamSid) {
+                closingMarkPending = true;
+                conn.socket.send(JSON.stringify({ event: "mark", streamSid: wsContext.streamSid, mark: { name: "no_availability_closing_complete" } }));
+              } else {
+                console.warn("Closing response did not complete; leaving the call open.");
+              }
+              closingResponseId = null;
+            }
+
+            if (res.type === "conversation.item.input_audio_transcription.completed") {
+              console.log(`Caller said: ${res.transcript || ""}`);
+            }
+
+            if (res.type === "conversation.item.input_audio_transcription.failed") {
+              console.error("Caller transcription failed:", res.error);
+            }
+
+            if (res.type === "input_audio_buffer.speech_started" && playingAudio) {
+              const interrupted = playingAudio;
+              playingAudio = null;
+              interruptedResponses.add(interrupted.responseId);
+              closingMarkPending = false;
+              if (conn.socket.readyState === WebSocket.OPEN && wsContext.streamSid) {
+                conn.socket.send(JSON.stringify({ event: "clear", streamSid: wsContext.streamSid }));
+              }
+              const audioEndMs = Math.min(Math.floor(interrupted.bytesSent / 8), Math.max(0, latestMediaTimestamp - interrupted.startedAt));
+              if (interrupted.itemId && aiWs.readyState === WebSocket.OPEN) {
+                aiWs.send(JSON.stringify({ type: "conversation.item.truncate", item_id: interrupted.itemId, content_index: interrupted.contentIndex, audio_end_ms: audioEndMs }));
+              }
+              console.log("Caller interrupted assistant; cleared queued audio.");
+            }
+
             if (
               res.type ===
                 "response.output_audio.delta" &&
               res.delta
             ) {
+              if (interruptedResponses.has(res.response_id)) return;
+              if (!playingAudio || playingAudio.itemId !== res.item_id) {
+                playingAudio = { itemId: res.item_id, responseId: res.response_id, contentIndex: res.content_index ?? 0, startedAt: latestMediaTimestamp, bytesSent: 0 };
+              }
+              playingAudio.bytesSent += Buffer.byteLength(res.delta, "base64");
               assistantIsSpeaking = true;
+              if (res.response_id === closingResponseId) closingAudioSent = true;
 
               conn.socket.send(
                 JSON.stringify({
@@ -3992,6 +3984,9 @@ Rules:
             ) {
               assistantIsSpeaking = false;
               waitingForTurnToFinish = false;
+              if (!interruptedResponses.has(res.response_id) && wsContext.streamSid && conn.socket.readyState === WebSocket.OPEN) {
+                conn.socket.send(JSON.stringify({ event: "mark", streamSid: wsContext.streamSid, mark: { name: `audio_done:${res.response_id}` } }));
+              }
               console.log(
                 "OpenAI response completed."
               );
@@ -4110,7 +4105,8 @@ Rules:
               }
 
               sendAssistantFollowUp(
-                toolResult.responseInstruction
+                toolResult.responseInstruction,
+                toolResult.endCallAfterResponse
               );
             }
           } catch (err) {
@@ -4125,6 +4121,19 @@ Rules:
       conn.socket.on("message", (msg) => {
         try {
           const data = JSON.parse(msg);
+
+          if (data.event === "mark" && playingAudio && data.mark?.name === `audio_done:${playingAudio.responseId}`) {
+            playingAudio = null;
+          }
+
+          if (data.event === "mark" && data.mark?.name === "no_availability_closing_complete" && closingMarkPending) {
+            closingMarkPending = false;
+            if (wsContext.callSid) {
+              twilioClient.calls(wsContext.callSid).update({ status: "completed" })
+                .then(() => console.log("Call ended after availability closing."))
+                .catch((error) => console.error("Unable to end call after closing:", error.message));
+            }
+          }
 
           if (data.event === "start") {
             wsContext.streamSid =
@@ -4155,6 +4164,7 @@ Rules:
             aiWs.readyState ===
               WebSocket.OPEN
           ) {
+            latestMediaTimestamp = Number(data.media.timestamp) || latestMediaTimestamp;
             aiWs.send(
               JSON.stringify({
                 type:
@@ -4302,6 +4312,7 @@ async function saveCallRecord(context) {
       Script_tag: context.SYSTEM_TAG,
       FAQ_Matched: context.faqMatched,
       FAQ_Escalated: context.faqEscalated,
+      Transfer_Reason: context.transferReason || null,
       Appointment_Requested:
         context.appointmentRequested,
       Transfer_Requested:
@@ -4382,10 +4393,10 @@ async function transferLiveCall(
         ),
       });
 
-    context.transferSucceeded = true;
+    context.transferSucceeded = null;
 
     console.log(
-      "Live agent transfer succeeded for call:",
+      "Live agent transfer initiated for call:",
       context.callSid
     );
 
@@ -4446,37 +4457,37 @@ async function handleFunctionCall(
     parsed
   );
 
-  if (
-    functionName ===
-    "get_faq_answer"
-  ) {
-    context.lastToolUsed =
-      "get_faq_answer";
-
-    const result =
-      findBestFaqMatch(
-        parsed.question
-      );
-
-    context.faqMatched = result.found;
-    context.lastFaqId =
-      result.faqId || "";
-
-    console.log(
-      "FAQ tool called. Answer found:",
-      result.found
-    );
-
-    if (!result.found) {
-      context.faqEscalated = true;
+  if (functionName === "collect_booking_details") {
+    const state = context.preBooking;
+    const changed = ["service", "name", "phone", "email", "guest_count", "email_declined"]
+      .some((key) => Object.hasOwn(parsed, key));
+    if (changed) state.confirmed = false;
+    if (typeof parsed.service === "string" && parsed.service.trim()) state.service = parsed.service.trim();
+    if (typeof parsed.name === "string" && parsed.name.trim()) state.details.name = parsed.name.trim();
+    if (typeof parsed.phone === "string" && normalizePhoneValue(parsed.phone)) state.details.phone = normalizePhoneValue(parsed.phone);
+    if (Number.isInteger(parsed.guest_count) && parsed.guest_count > 0) state.details.guestCount = parsed.guest_count;
+    if (typeof parsed.email === "string" && extractEmailFromRequest(parsed.email)) {
+      state.details.email = extractEmailFromRequest(parsed.email);
+      state.emailAsked = true;
     }
-
+    if (parsed.email_declined === true) {
+      delete state.details.email;
+      state.emailAsked = true;
+    }
+    const missing = [];
+    if (!state.service) missing.push("craft or service");
+    if (!state.details.name) missing.push("full name");
+    if (!state.details.phone) missing.push("preferred contact phone number");
+    if (!state.details.guestCount) missing.push("number of guests");
+    if (!state.emailAsked) missing.push("optional email address");
+    if (!missing.length && parsed.confirmed === true && !changed) state.confirmed = true;
     return {
-      output: result,
-      // Unknown FAQ questions must transfer rather than improvise answers.
-      responseInstruction: result.found
-        ? "Answer the caller in one or two short sentences using only the returned FAQ answer. If a very short follow-up is useful, ask one specific question. Do not add filler, reassurance, capability summaries, or generic closing phrases."
-        : 'Say exactly: "Transferring your call, hold back." Then call transfer_to_live_agent with reason "faq_unavailable".',
+      output: { status: state.confirmed ? "details_confirmed" : missing.length ? "collecting_details" : "awaiting_details_confirmation", details: state.details, service: state.service, email_declined: state.emailAsked && !state.details.email, missing },
+      responseInstruction: state.confirmed
+        ? 'Say exactly: "Thank you for confirming. What date and time would you like?" Do not check availability until they answer.'
+        : missing.length
+          ? `Gently ask for the next missing detail only: ${missing[0]}. The email is optional. Never say the booking is confirmed.`
+          : "Naturally read back the craft, guest count, name, phone number, and email if provided, or briefly acknowledge that the caller chose not to give one. Speak in conversational sentences, not a list or field labels. Ask if everything is correct. If anything is corrected, update it and read back again. Do not check availability yet.",
       skipFollowUp: false,
     };
   }
@@ -4520,6 +4531,15 @@ async function handleFunctionCall(
     functionName ===
     "transfer_to_live_agent"
   ) {
+    if (parsed.caller_confirmed !== true) {
+      return {
+        output: { transferred: false, reason: "caller_confirmation_required" },
+        responseInstruction: "Explain gently that a colleague can help answer accurately, and ask whether the caller would like to be connected. Transfer only after they explicitly agree.",
+        skipFollowUp: false,
+      };
+    }
+    context.transferReason = parsed.reason || "unspecified";
+    if (context.transferReason === "faq_unavailable") context.faqEscalated = true;
     console.log(
       "Transfer requested."
     );
